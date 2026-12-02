@@ -1,0 +1,54 @@
+name: Build firmware
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test tools
+        run: pip install pillow numpy
+      - name: Simulator build + logic tests + storage/decoder tests (ASAN/UBSAN)
+        run: |
+          ./sim/build.sh
+          ./sim/test_logic_main.sh
+          ./sim/test_storage.sh
+          ./sim/check_pico.sh
+      - name: Scenario + fuzzing with demo documents and photos
+        run: |
+          ./build/fat_test format build/demo.img
+          python3 tools/make_demo_fs.py build/demo.img
+          mkdir -p out && ./build/sim out build/demo.img
+          ./build/sim fuzz 2 build/demo.img
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc-arm-none-eabi libnewlib-arm-none-eabi build-essential
+      - name: Pico SDK (with TinyUSB)
+        run: |
+          git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk "$HOME/pico-sdk"
+          git -C "$HOME/pico-sdk" submodule update --init --depth 1 lib/tinyusb
+      - name: Build
+        run: |
+          export PICO_SDK_PATH="$HOME/pico-sdk"
+          cmake -B build-fw -S .
+          cmake --build build-fw -j"$(nproc)"
+          arm-none-eabi-size build-fw/touchos.elf
+      - name: Firmware must stay below the settings sector (1 MB)
+        run: |
+          size=$(stat -c %s build-fw/touchos.bin)
+          echo "firmware: $size bytes"
+          test "$size" -lt 1000000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: touchos-uf2
+          path: build-fw/touchos.uf2
