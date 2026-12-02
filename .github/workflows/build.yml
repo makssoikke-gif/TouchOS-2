@@ -1,0 +1,95 @@
+
+name: TouchOS 2.0 Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            gcc-arm-none-eabi \
+            libnewlib-arm-none-eabi \
+            build-essential \
+            unzip
+          python3 -m pip install pillow numpy
+
+      - name: Extract TouchOS ZIP
+        run: |
+          ZIP_FILE=$(find . -maxdepth 1 -type f -iname '*.zip' | head -n 1)
+
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: ZIP archive not found!"
+            exit 1
+          fi
+
+          echo "Using archive: $ZIP_FILE"
+          mkdir extracted
+          unzip -q "$ZIP_FILE" -d extracted
+
+          PROJECT_DIR=$(dirname "$(find extracted -name CMakeLists.txt -print -quit)")
+
+          if [ ! -f "$PROJECT_DIR/CMakeLists.txt" ]; then
+            echo "ERROR: CMakeLists.txt not found!"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Run simulator tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          chmod +x sim/*.sh
+          ./sim/build.sh
+          ./sim/test_logic_main.sh
+          ./sim/test_storage.sh
+          ./sim/check_pico.sh
+
+      - name: Install Raspberry Pi Pico SDK
+        run: |
+          git clone --depth 1 --branch 2.1.1 \
+            https://github.com/raspberrypi/pico-sdk \
+            "$HOME/pico-sdk"
+
+          git -C "$HOME/pico-sdk" submodule update \
+            --init --depth 1 lib/tinyusb
+
+          echo "PICO_SDK_PATH=$HOME/pico-sdk" >> "$GITHUB_ENV"
+
+      - name: Build RP2040 firmware
+        run: |
+          cmake -B build-fw \
+            -S "$PROJECT_DIR" \
+            -DPICO_BOARD=pico
+
+          cmake --build build-fw -j$(nproc)
+
+          arm-none-eabi-size build-fw/touchos.elf
+
+      - name: Check firmware size
+        run: |
+          SIZE=$(stat -c %s build-fw/touchos.bin)
+          echo "Firmware size: $SIZE bytes"
+          test "$SIZE" -lt 1000000
+
+      - name: Upload UF2 firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: TouchOS-2.0-UF2
+          path: build-fw/touchos.uf2
+          if-no-files-found: error
+
